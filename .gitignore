@@ -1,0 +1,21 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan.out
+*.tfplan
+crash.log
+crash.*.log
+
+# Local overrides — these are for operator-specific state, not the module
+terraform.tfvars
+*.auto.tfvars
+
+# Local image assets — large, not published
+images/
+
+# Logs
+logs/
+
+# Editor / OS
+.DS_Store

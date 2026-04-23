@@ -1,0 +1,93 @@
+#cloud-config
+write_files:
+  - path: /tmp/do.json
+    encoding: base64
+    content: ${do_json}
+
+runcmd:
+  # Download DO
+  - mkdir -p /var/config/rest/downloads
+  - for i in {1..30}; do curl -f -L -o /var/config/rest/downloads/f5-declarative-onboarding-1.47.0-14.noarch.rpm https://github.com/F5Networks/f5-declarative-onboarding/releases/download/v1.47.0/f5-declarative-onboarding-1.47.0-14.noarch.rpm && break || sleep 10; done
+  # Create Onboard Script
+  - |
+    cat > /config/onboard.sh << 'EOF'
+    #!/bin/bash
+    LOG_FILE="/var/log/onboard.log"
+    exec &> >(tee -a "$LOG_FILE")
+
+    echo "Starting Onboarding at $(date)..."
+
+    # 1. Wait for MCPD
+    echo "Waiting for MCPD..."
+    while ! tmsh show sys hardware > /dev/null 2>&1; do sleep 5; done
+    echo "MCPD is up."
+
+    # 2. Wait for iControl LX
+    echo "Waiting for iControl LX..."
+    while true; do
+      CODE=$(curl -s -o /dev/null -w "%%{http_code}" -u 'admin:${admin_password}' http://localhost:8100/mgmt/shared/iapp/package-management-tasks)
+      if [ "$${CODE}" -eq 200 ]; then break; fi
+      sleep 5
+    done
+    echo "iControl LX is up."
+
+    # 3. Install DO if not present
+    if ! rpm -qa | grep f5-declarative-onboarding; then
+      echo "Installing DO..."
+      TASK=$(curl -s -u 'admin:${admin_password}' -H "Content-Type: application/json" -X POST -d '{"operation":"INSTALL","packageFilePath":"/var/config/rest/downloads/f5-declarative-onboarding-1.47.0-14.noarch.rpm"}' http://localhost:8100/mgmt/shared/iapp/package-management-tasks | jq -r .id)
+      
+      echo "Installation Task ID: $${TASK}"
+      
+      # Wait for Task
+      while true; do
+          STATUS=$(curl -s -u 'admin:${admin_password}' http://localhost:8100/mgmt/shared/iapp/package-management-tasks/$${TASK} | jq -r .status)
+          if [ "$${STATUS}" == "FINISHED" ]; then break; fi
+          if [ "$${STATUS}" == "FAILED" ]; then 
+              echo "Extension Installation Failed:"; 
+              curl -s -u 'admin:${admin_password}' http://localhost:8100/mgmt/shared/iapp/package-management-tasks/$${TASK} | jq .
+              exit 1
+          fi
+          echo "Waiting for Install (Status: $${STATUS})..."
+          sleep 5
+      done
+      echo "DO Installed."
+    else
+      echo "DO already installed."
+    fi
+
+    # 4. Wait for DO Endpoint
+    echo "Waiting for DO API..."
+    while true; do
+        CODE=$(curl -s -o /dev/null -w "%%{http_code}" -u 'admin:${admin_password}' http://localhost:8100/mgmt/shared/declarative-onboarding/info)
+        if [ "$${CODE}" -eq 200 ]; then break; fi
+        sleep 5
+    done
+    echo "DO API is up."
+
+    # 5. Decode base64 payload if needed (cloud-init handled it writing to disk, but let's ensure it's valid)
+    # The file /tmp/do.json is already decoded by cloud-init "encoding: base64" directive.
+
+    # 6. Apply Configuration
+    # 6. Apply Configuration
+    echo "Applying DO Configuration..."
+    DO_TASK=$(curl -s -u 'admin:${admin_password}' -d @/tmp/do.json -H "Content-Type: application/json" -k -X POST http://localhost:8100/mgmt/shared/declarative-onboarding | jq -r .id)
+    
+    echo "DO Task ID: $${DO_TASK}"
+
+    # Wait for Task
+    while true; do
+        STATUS=$(curl -s -u 'admin:${admin_password}' http://localhost:8100/mgmt/shared/declarative-onboarding/task/$${DO_TASK} | jq -r .result.status)
+        if [ "$${STATUS}" == "FINISHED" ]; then break; fi
+        if [ "$${STATUS}" == "ERROR" ] || [ "$${STATUS}" == "FAILED" ]; then 
+            echo "DO Configuration Failed:"; 
+            curl -s -u 'admin:${admin_password}' http://localhost:8100/mgmt/shared/declarative-onboarding/task/$${DO_TASK} | jq .
+            exit 1
+        fi
+        echo "Waiting for DO Config (Status: $${STATUS})..."
+        sleep 10
+    done
+    
+    echo "Onboarding Complete."
+    EOF
+  - chmod +x /config/onboard.sh
+  - nohup /config/onboard.sh &
